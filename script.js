@@ -131,9 +131,23 @@ const RealAdapter = {
      jauh lebih cepat dibanding 6 permintaan terpisah karena Apps Script hanya perlu
      "bangun" satu kali untuk melayani semuanya sekaligus. */
   async getAllBatch(){
-    const res = await fetch(API_URL, { method:'POST', body: JSON.stringify({ action:'getAllBatch', token: API_TOKEN }) });
+    const res = await fetch(API_URL, { method:'POST', body: JSON.stringify({ action:'getAllBatch', sinceDays: ABSENSI_RECENT_DAYS, token: API_TOKEN }) });
     const json = await res.json();
     if (!json.ok) throw new Error(json.error || 'Gagal mengambil data');
+    return json.data;
+  },
+  /* Riwayat absensi LAMA (lebih tua dari ABSENSI_RECENT_DAYS hari). */
+  async getOlder(type){
+    const res = await fetch(API_URL, { method:'POST', body: JSON.stringify({ action:'getOlder', type, sinceDays: ABSENSI_RECENT_DAYS, token: API_TOKEN }) });
+    const json = await res.json();
+    if (!json.ok) throw new Error(json.error || 'Gagal mengambil riwayat lama');
+    return json.data;
+  },
+  /* Ambil kolom berat (TTD / BuktiFoto) saja, terpisah dari getAllBatch. */
+  async getHeavy(type){
+    const res = await fetch(API_URL, { method:'POST', body: JSON.stringify({ action:'getHeavy', type, token: API_TOKEN }) });
+    const json = await res.json();
+    if (!json.ok) throw new Error(json.error || 'Gagal mengambil lampiran');
     return json.data;
   },
   async create(type, data){
@@ -213,6 +227,8 @@ const DemoAdapter = {
   read(type){ return JSON.parse(localStorage.getItem(this.key(type)) || '[]'); },
   write(type, arr){ localStorage.setItem(this.key(type), JSON.stringify(arr)); },
   async getAll(type){ return this.read(type); },
+  async getHeavy(type){ return []; },
+  async getOlder(type){ return []; },
   /* Padanan getAllBatch di RealAdapter, supaya kode loadAll() bisa sama untuk kedua mode. */
   async getAllBatch(){
     const out = {};
@@ -443,20 +459,118 @@ function isThisMonth(dateStr){
 }
 
 /* ---------------- DATA LOADING ---------------- */
-async function loadAll(){
-  showLoading(true);
+/* ---- Cache tampilan cepat (stale-while-revalidate) ----
+   Data ringan terakhir disimpan di localStorage supaya Dashboard langsung terisi
+   saat app dibuka, lalu diperbarui diam-diam begitu server menjawab. Cache
+   dihapus saat Keluar dan dipisah per akun. Foto/TTD tidak ikut di-cache. */
+/* Absensi dimuat bertahap: N hari terakhir dulu (cepat), sisanya menyusul. */
+const ABSENSI_RECENT_DAYS = 200;
+const CACHE_KEY = 'bk_cache_v2';
+function cacheIdentity(){ return `${USER_ROLE}|${USER_ROLE==='guru'?GURU_NAMA:(USER_ROLE==='konselor'?KONSELOR_NAMA:'admin')}|${API_URL}`; }
+function saveCache(data){
   try{
-    const data = await adapter.getAllBatch();
-    TYPES.forEach(t => STATE[t] = data[t] || []);
-    STATE.masterPelanggaran = data.masterPelanggaran || [];
-    STATE.guru = data.guru || [];
-    STATE.konselor = data.konselor || [];
-    STATE.siswaLulus = data.siswaLulus || [];
-    applySettingsFromServer(data.pengaturan || {});
-    applyProfileFromServer(data._me);
-    populateClassFilters();
+    const light = {};
+    [...TYPES,'masterPelanggaran','siswaLulus'].forEach(t => {
+      light[t] = (data[t] || []).map(r => { const o = { ...r }; delete o.TTD; delete o.BuktiFoto; return o; });
+    });
+    localStorage.setItem(CACHE_KEY, JSON.stringify({ id: cacheIdentity(), at: Date.now(), data: light }));
+  }catch(e){ try{ localStorage.removeItem(CACHE_KEY); }catch(_){} }
+}
+function readCache(){
+  try{
+    const c = JSON.parse(localStorage.getItem(CACHE_KEY) || 'null');
+    return (c && c.id === cacheIdentity()) ? c.data : null;
+  }catch(e){ return null; }
+}
+function clearCache(){ try{ localStorage.removeItem(CACHE_KEY); }catch(e){} }
+
+function applyBatchToState(data){
+  TYPES.forEach(t => STATE[t] = data[t] || []);
+  STATE.masterPelanggaran = data.masterPelanggaran || [];
+  STATE.guru = data.guru || STATE.guru || [];
+  STATE.konselor = data.konselor || STATE.konselor || [];
+  STATE.siswaLulus = data.siswaLulus || [];
+  populateClassFilters();
+  renderCurrentPage();
+  renderDashboard();
+}
+
+/* ---- Lampiran berat (TTD Konseling, BuktiFoto Kolaborasi) ----
+   Server mengirimnya terpisah. Sebelum selesai, STATE belum punya kolom itu,
+   jadi form Edit & Laporan WAJIB menunggu ensureHeavyLoaded() agar kolom yang
+   belum termuat tidak tertimpa kosong saat disimpan. */
+let HEAVY_LOADED = false;
+let heavyPromise = null;
+function loadHeavy(){
+  HEAVY_LOADED = false;
+  heavyPromise = (async () => {
+    const jobs = [['konseling','TTD'], ['kolaborasi','BuktiFoto']].map(async ([type, col]) => {
+      let list = [];
+      try{ list = await adapter.getHeavy(type); }catch(e){ throw e; }
+      const map = {};
+      (list || []).forEach(x => { map[String(x.ID)] = x[col]; });
+      STATE[type].forEach(r => { if (map[String(r.ID)]) r[col] = map[String(r.ID)]; });
+    });
+    await Promise.all(jobs);
+    HEAVY_LOADED = true;
+    renderCurrentPage();
+  })().catch(err => { heavyPromise = null; throw err; });
+  return heavyPromise;
+}
+let OLDER_LOADED = false;
+let olderPromise = null;
+function loadOlder(){
+  OLDER_LOADED = false;
+  olderPromise = (async () => {
+    const list = await adapter.getOlder('absensi');
+    const have = new Set(STATE.absensi.map(r => String(r.ID)));
+    (list || []).forEach(r => { if (!have.has(String(r.ID))) STATE.absensi.push(r); });
+    OLDER_LOADED = true;
     renderCurrentPage();
     renderDashboard();
+  })().catch(err => { olderPromise = null; throw err; });
+  return olderPromise;
+}
+async function ensureOlderLoaded(){
+  if (OLDER_LOADED) return;
+  showLoading(true);
+  try{
+    if (!olderPromise) loadOlder();
+    await olderPromise;
+  }catch(err){
+    toast('Gagal memuat riwayat absensi lama: ' + err.message, 'error');
+    throw err;
+  }finally{ showLoading(false); }
+}
+async function ensureHeavyLoaded(){
+  if (HEAVY_LOADED) return;
+  showLoading(true);
+  try{
+    if (!heavyPromise) loadHeavy();
+    await heavyPromise;
+  }catch(err){
+    toast('Gagal memuat lampiran (foto/TTD): ' + err.message, 'error');
+    throw err;
+  }finally{ showLoading(false); }
+}
+
+async function loadAll(){
+  const cached = (adapter === DemoAdapter) ? null : readCache();
+  if (cached){
+    // Tampilkan seketika dari cache; tanpa overlay spinner.
+    try{ applyBatchToState(cached); }catch(e){}
+  } else {
+    showLoading(true);
+  }
+  try{
+    const data = await adapter.getAllBatch();
+    if (adapter !== DemoAdapter) saveCache(data);
+    applySettingsFromServer(data.pengaturan || {});
+    applyProfileFromServer(data._me);
+    applyBatchToState(data);
+    // Lampiran berat dimuat belakangan, tidak menghalangi tampilan.
+    loadHeavy().catch(() => {});
+    loadOlder().catch(() => {});
   }catch(err){
     toast('Gagal memuat data: ' + err.message, 'error');
   }finally{
@@ -1121,7 +1235,8 @@ function renderPelanggaranChart(){
 function renderAbsensiChart(canvasId, absensiData){
   const statuses = ['Hadir','Sakit','Izin','Alpa'];
   const colorMap = { Hadir:'#3E9A63', Sakit:'#3B7DD8', Izin:'#E0932F', Alpa:'#D9614F' };
-  const counts = statuses.map(s => absensiData.filter(a=>a.Status===s).length);
+  const tally = {}; for (let i = 0; i < absensiData.length; i++){ const st = absensiData[i].Status; tally[st] = (tally[st] || 0) + 1; }
+  const counts = statuses.map(s => tally[s] || 0);
   destroyChart(canvasId);
   const isDoughnut = canvasId === 'chartAbsensi';
   charts[canvasId] = new Chart($('#'+canvasId), {
@@ -1280,20 +1395,30 @@ $('#btnBulkDeleteSiswa')?.addEventListener('click', async () => {
 $('#filterKelasSiswa').addEventListener('change', () => renderSiswa());
 
 /* ---------------- ABSENSI ---------------- */
-function renderAbsensi(searchQuery){
+/* Tabel Absensi hanya menggambar sebagian baris (ABSENSI_PAGE_SIZE) lalu menambah
+   lagi lewat tombol "Tampilkan lagi". Menggambar ~20 ribu baris sekaligus itu yang
+   bikin pindah menu lambat. Grafik tetap menghitung SEMUA baris yang cocok filter. */
+const ABSENSI_PAGE_SIZE = 200;
+let absensiLimit = ABSENSI_PAGE_SIZE;
+function renderAbsensi(searchQuery, keepLimit){
+  // Dipanggil juga sebagai handler 'change' (argumen pertama = Event), jadi pastikan string.
+  if (typeof searchQuery !== 'string') searchQuery = undefined;
+  if (keepLimit !== true) absensiLimit = ABSENSI_PAGE_SIZE;
   const tgl = $('#filterTglAbsensi').value;
   const kelas = $('#filterKelasAbsensi').value;
   const status = $('#filterStatusAbsensi').value;
   let rows = STATE.absensi.filter(a => (!tgl || a.Tanggal===tgl) && (!kelas || a.Kelas===kelas) && (!status || a.Status===status));
   if (searchQuery) rows = rows.filter(a => (a.Nama||'').toLowerCase().includes(searchQuery) || (a.Keterangan||'').toLowerCase().includes(searchQuery));
-  rows.sort((a,b)=> new Date(b.Tanggal)-new Date(a.Tanggal));
+  // Tanggal berformat yyyy-MM-dd -> cukup bandingkan string (jauh lebih cepat dari new Date()).
+  rows.sort((a,b)=> { const x = String(b.Tanggal||''), y = String(a.Tanggal||''); return x < y ? -1 : (x > y ? 1 : 0); });
   renderAbsensiChart('chartAbsensiPage', rows);
   const tbody = $('#tableAbsensi tbody');
   const emptyState = $('#page-absensi .empty-state');
   if (!rows.length){ tbody.innerHTML=''; emptyState.style.display='block'; return; }
   emptyState.style.display='none';
   const badgeCls = { Hadir:'success', Sakit:'info', Izin:'amber', Alpa:'danger' };
-  tbody.innerHTML = rows.map(a => `<tr>
+  const shown = rows.slice(0, absensiLimit);
+  tbody.innerHTML = shown.map(a => `<tr>
       <td>${fmtDate(a.Tanggal)}</td><td>${escapeHtml(a.Nama||'-')}</td><td>${escapeHtml(a.Kelas||'-')}</td>
       <td><span class="badge badge--${badgeCls[a.Status]||'muted'}">${escapeHtml(a.Status||'-')}</span></td>
       <td>${escapeHtml(a.Keterangan||'-')}</td>
@@ -1301,8 +1426,16 @@ function renderAbsensi(searchQuery){
         <button class="icon-btn-sm wa" data-wa="${escapeHtml(a.ID)}" title="Kirim WA ke orang tua"><i class="fa-brands fa-whatsapp"></i></button>
         <button class="icon-btn-sm" data-edit="absensi" data-id="${escapeHtml(a.ID)}"><i class="fa-solid fa-pen"></i></button>
         <button class="icon-btn-sm danger" data-del="absensi" data-id="${escapeHtml(a.ID)}"><i class="fa-solid fa-trash"></i></button>
-      </div></td></tr>`).join('');
+      </div></td></tr>`).join('')
+    + (rows.length > shown.length
+      ? `<tr><td colspan="6" style="text-align:center;padding:14px"><span class="muted">Menampilkan ${shown.length} dari ${rows.length} data. </span><button type="button" class="btn btn-ghost" data-absensi-more>Tampilkan ${Math.min(ABSENSI_PAGE_SIZE, rows.length - shown.length)} lagi</button></td></tr>`
+      : '');
 }
+document.addEventListener('click', e => {
+  if (!e.target.closest('[data-absensi-more]')) return;
+  absensiLimit += ABSENSI_PAGE_SIZE;
+  renderAbsensi($('#globalSearch').value.trim().toLowerCase() || undefined, true);
+});
 ['#filterTglAbsensi','#filterKelasAbsensi','#filterStatusAbsensi'].forEach(sel => $(sel).addEventListener('change', renderAbsensi));
 
 /* ---------------- PELANGGARAN ---------------- */
@@ -1552,6 +1685,11 @@ const FORM_CONFIG = {
 
 /* ---------------- MODAL FORM ---------------- */
 function openForm(type, id, prefill){
+  // Edit konseling/kolaborasi butuh TTD/BuktiFoto yang sudah termuat (cegah tertimpa kosong).
+  if (id && (type === 'konseling' || type === 'kolaborasi') && !HEAVY_LOADED && USER_ROLE !== 'demo'){
+    ensureHeavyLoaded().then(() => openForm(type, id, prefill)).catch(() => {});
+    return;
+  }
   const cfg = FORM_CONFIG[type];
   const existing = id ? STATE[type].find(o => String(o.ID)===String(id)) : null;
   $('#modalTitle').textContent = (existing ? 'Edit ' : 'Tambah ') + cfg.title;
@@ -2139,7 +2277,8 @@ function periodeLabel(){
   return 'Semua Tanggal';
 }
 
-$('#btnGenerateReport').addEventListener('click', () => {
+$('#btnGenerateReport').addEventListener('click', async () => {
+  try{ await ensureHeavyLoaded(); await ensureOlderLoaded(); }catch(e){ return; }
   const type = $('#reportType').value;
 
   if (type === 'individu'){
@@ -3005,6 +3144,7 @@ function applyRoleUI(){
 }
 
 function logout(){
+  clearCache();
   API_TOKEN = ''; USER_ROLE = 'admin'; GURU_NAMA = ''; GURU_KELAS = []; KONSELOR_NAMA = ''; KONSELOR_KELAS = [];
   localStorage.removeItem('bk_api_token');
   localStorage.removeItem('bk_role');
@@ -3055,7 +3195,8 @@ $('#logoutBtnMobile').addEventListener('click', () => { closeMoreSheet(); logout
    data. Tidak mengubah data apapun di Sheet — cuma membaca STATE yang sedang
    dimuat lalu menuliskannya ke file baru di komputer pengguna. */
 const BACKUP_SHEET_NAMES = { siswa:'Siswa', absensi:'Absensi', pelanggaran:'Pelanggaran', konseling:'Konseling', kolaborasi:'Kolaborasi' };
-function downloadFullBackup(){
+async function downloadFullBackup(){
+  try{ await ensureHeavyLoaded(); await ensureOlderLoaded(); }catch(e){ return; }
   if (!TYPES.some(t => STATE[t] && STATE[t].length)){
     toast('Belum ada data yang bisa di-backup. Muat ulang data terlebih dahulu.', 'error');
     return;
